@@ -1,0 +1,40 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request, status
+from fastapi.responses import JSONResponse
+
+from app import models  # noqa: F401  (registers tables on Base.metadata)
+from app.api import router
+from app.chat import router as chat_router
+from app.db import Base, engine
+from app.services.errors import InvalidInputError, NotFoundError
+from app.sessions import router as sessions_router
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    Base.metadata.create_all(engine)
+    yield
+
+
+app = FastAPI(title="BankBot", version="0.1.0", lifespan=lifespan)
+app.include_router(router)
+app.include_router(chat_router)
+app.include_router(sessions_router)
+
+
+@app.exception_handler(NotFoundError)
+async def not_found_handler(_: Request, exc: NotFoundError) -> JSONResponse:
+    return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"detail": str(exc)})
+
+
+@app.exception_handler(InvalidInputError)
+async def invalid_input_handler(_: Request, exc: InvalidInputError) -> JSONResponse:
+    return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"detail": str(exc)})
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    """Liveness check: returns ok when the server is up."""
+    return {"status": "ok"}
