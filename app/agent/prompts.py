@@ -16,10 +16,10 @@ def _base() -> str:
 
 
 _ACCOUNT_NUMBER_RULE = (
-    "Never invent an account number: use one the customer gave you or one returned by "
-    "list_customer_accounts. If you know the customer id but not the account number, "
-    "call list_customer_accounts first, then use the account number it returns. "
-    "If you have neither, ask the customer."
+    "The customer is already logged in and the tools only return their own data, so never "
+    "ask for a customer id. Never invent an account number: use one the customer gave you "
+    "or one returned by list_my_accounts. If the customer does not say which account, call "
+    "list_my_accounts first and use what it returns."
 )
 
 
@@ -63,7 +63,7 @@ def service_prompt() -> str:
         f"{_base()} You handle service requests: address change, cheque book and KYC update, "
         "and the status of existing requests. Only raise a request the customer explicitly "
         "asked for. For an address change, ask for the full new address if the customer has "
-        "not given it. Raising a request needs the customer id: ask for it if you do not have it."
+        "not given it. The customer is already logged in, so never ask for a customer id."
     )
 
 

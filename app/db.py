@@ -1,6 +1,8 @@
 import os
 from collections.abc import Iterator
+from typing import Annotated
 
+from fastapi import Depends
 from sqlalchemy import create_engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
@@ -23,3 +25,6 @@ def get_db() -> Iterator[Session]:
     """FastAPI dependency: one session per request, closed when the request ends."""
     with SessionLocal() as session:
         yield session
+
+
+DB = Annotated[Session, Depends(get_db)]

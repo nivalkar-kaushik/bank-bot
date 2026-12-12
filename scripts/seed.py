@@ -1,12 +1,18 @@
 """Reset the database and fill it with synthetic customers, accounts and transactions.
 
 All people, emails, phone numbers and addresses here are fictional.
-Run from the project root: uv run python -m scripts.seed
+Every customer gets the password in BANKBOT_DEMO_PASSWORD, so the password itself is
+never written in code. Run from the project root:
+
+    BANKBOT_DEMO_PASSWORD='<choose one>' uv run python -m scripts.seed
 """
 
+import os
 import random
+import sys
 from datetime import date, datetime, time, timedelta
 
+from app.auth import hash_password
 from app.db import Base, SessionLocal, engine
 from app.models import (
     Account,
@@ -82,7 +88,10 @@ def _add_history(db, account: Account, rng: random.Random, start: date, salary_r
     account.balance_paise = balance
 
 
-def seed() -> None:
+MIN_PASSWORD_LENGTH = 8
+
+
+def seed(demo_password: str) -> None:
     rng = random.Random(42)  # fixed seed: same data on every run
     Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
@@ -97,6 +106,7 @@ def seed() -> None:
                 phone=f"+91-90000-0000{i}",
                 address=address,
                 kyc_verified_on=start - timedelta(days=365 * i),
+                password_hash=hash_password(demo_password),  # own random salt per customer
             )
             db.add(customer)
             db.flush()  # assigns customer.id without committing
@@ -125,8 +135,12 @@ def seed() -> None:
 
         for c in db.query(Customer).order_by(Customer.id):
             numbers = ", ".join(a.account_number for a in c.accounts)
-            print(f"customer {c.id}: {c.name:<14} accounts: {numbers}")
+            print(f"customer {c.id}: {c.name:<14} login: {c.email:<18} accounts: {numbers}")
 
 
 if __name__ == "__main__":
-    seed()
+    password = os.getenv("BANKBOT_DEMO_PASSWORD", "")
+    if len(password) < MIN_PASSWORD_LENGTH:
+        sys.exit(f"Set BANKBOT_DEMO_PASSWORD (at least {MIN_PASSWORD_LENGTH} characters) to the "
+                 "password every synthetic customer will log in with.")
+    seed(password)

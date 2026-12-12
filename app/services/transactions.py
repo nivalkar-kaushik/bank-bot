@@ -22,9 +22,11 @@ def _to_out(t: Transaction) -> TransactionOut:
     )
 
 
-def list_recent_transactions(db: Session, account_number: str, limit: int = 10) -> list[TransactionOut]:
-    """Most recent transactions on an account, newest first."""
-    account = get_account_row(db, account_number)
+def list_recent_transactions(
+    db: Session, customer_id: int, account_number: str, limit: int = 10
+) -> list[TransactionOut]:
+    """Most recent transactions on one of the customer's accounts, newest first."""
+    account = get_account_row(db, customer_id, account_number)
     rows = db.scalars(
         select(Transaction)
         .where(Transaction.account_id == account.id)
@@ -34,9 +36,11 @@ def list_recent_transactions(db: Session, account_number: str, limit: int = 10) 
     return [_to_out(t) for t in rows]
 
 
-def get_transaction(db: Session, account_number: str, transaction_id: int) -> TransactionOut:
-    """One transaction, looked up within the given account only."""
-    account = get_account_row(db, account_number)
+def get_transaction(
+    db: Session, customer_id: int, account_number: str, transaction_id: int
+) -> TransactionOut:
+    """One transaction, looked up within the given account of the customer only."""
+    account = get_account_row(db, customer_id, account_number)
     txn = db.scalar(
         select(Transaction).where(
             Transaction.id == transaction_id, Transaction.account_id == account.id
@@ -47,14 +51,16 @@ def get_transaction(db: Session, account_number: str, transaction_id: int) -> Tr
     return _to_out(txn)
 
 
-def get_statement(db: Session, account_number: str, from_date: date, to_date: date) -> StatementOut:
+def get_statement(
+    db: Session, customer_id: int, account_number: str, from_date: date, to_date: date
+) -> StatementOut:
     """Transactions between two dates (inclusive), oldest first, with opening and closing balances."""
     if from_date > to_date:
         raise InvalidInputError("from_date must be on or before to_date")
     if (to_date - from_date).days > MAX_STATEMENT_DAYS:
         raise InvalidInputError(f"Statement range cannot exceed {MAX_STATEMENT_DAYS} days")
 
-    account = get_account_row(db, account_number)
+    account = get_account_row(db, customer_id, account_number)
     start = datetime.combine(from_date, time.min)
     end = datetime.combine(to_date + timedelta(days=1), time.min)
 

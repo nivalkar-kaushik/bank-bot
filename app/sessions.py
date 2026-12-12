@@ -1,16 +1,16 @@
 """Read and delete stored conversations of the multi-agent endpoint.
 
-There is no authentication yet: anyone who knows a thread_id can read that
-conversation, including the account data in it. thread_ids are random UUIDs, which
-makes them hard to guess but not secret once shared.
+A conversation can only be read or deleted by the customer who started it. Any other
+caller gets 404, the same as for a thread_id that does not exist.
 """
 
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Response, status
+from fastapi import APIRouter, Response, status
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 
 from app.agent.multi import delete_session, get_session
+from app.auth import CurrentCustomer
 from app.schemas import SessionMessage, SessionOut, ToolCallRecord
 
 router = APIRouter(prefix="/sessions", tags=["sessions"])
@@ -28,11 +28,9 @@ def _to_session_message(m: BaseMessage) -> SessionMessage:
 
 
 @router.get("/{thread_id}", response_model=SessionOut)
-def read_session(thread_id: UUID) -> SessionOut:
+def read_session(thread_id: UUID, customer_id: CurrentCustomer) -> SessionOut:
     """Everything stored for one conversation: every message, including tool calls and results."""
-    values = get_session(str(thread_id))
-    if values is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Session not found")
+    values = get_session(str(thread_id), customer_id)  # NotFoundError becomes 404 in main.py
     return SessionOut(
         thread_id=str(thread_id),
         route=values.get("route"),
@@ -41,7 +39,7 @@ def read_session(thread_id: UUID) -> SessionOut:
 
 
 @router.delete("/{thread_id}", status_code=status.HTTP_204_NO_CONTENT)
-def remove_session(thread_id: UUID) -> Response:
+def remove_session(thread_id: UUID, customer_id: CurrentCustomer) -> Response:
     """Delete a conversation and all its checkpoints."""
-    delete_session(str(thread_id))
+    delete_session(str(thread_id), customer_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

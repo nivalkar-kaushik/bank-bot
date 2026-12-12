@@ -62,6 +62,12 @@ class ServiceRequestOut(BaseModel):
     created_at: datetime
 
 
+class TokenOut(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    expires_in: int  # seconds
+
+
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
 

@@ -8,8 +8,17 @@ from app.schemas import AccountOut, BalanceOut, paise_to_rupees
 from app.services.errors import NotFoundError
 
 
-def get_account_row(db: Session, account_number: str) -> Account:
-    account = db.scalar(select(Account).where(Account.account_number == account_number))
+def get_account_row(db: Session, customer_id: int, account_number: str) -> Account:
+    """The account, only if customer_id owns it.
+
+    Another customer's account gets the same "not found" as a missing one, so a caller
+    cannot probe which account numbers exist.
+    """
+    account = db.scalar(
+        select(Account).where(
+            Account.account_number == account_number, Account.customer_id == customer_id
+        )
+    )
     if account is None:
         raise NotFoundError(f"Account {account_number} not found")
     return account
@@ -33,9 +42,9 @@ def list_accounts(db: Session, customer_id: int) -> list[AccountOut]:
     ]
 
 
-def get_balance(db: Session, account_number: str) -> BalanceOut:
-    """Current balance of one account."""
-    account = get_account_row(db, account_number)
+def get_balance(db: Session, customer_id: int, account_number: str) -> BalanceOut:
+    """Current balance of one of the customer's accounts."""
+    account = get_account_row(db, customer_id, account_number)
     return BalanceOut(
         account_number=account.account_number,
         balance=paise_to_rupees(account.balance_paise),

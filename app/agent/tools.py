@@ -5,6 +5,11 @@ and its docstring, turned into a JSON schema by @tool. Those three things are
 all it has to decide which tool to call and with what arguments, so the
 docstrings are written for the model.
 
+Every tool also takes customer_id, marked InjectedToolArg. That argument is left
+out of the schema the model sees, so the model cannot choose it; run_tool_call in
+loop.py fills it in from the logged-in customer. The service functions then only
+return data that customer owns.
+
 Each tool opens its own database session and returns JSON text, because a tool
 result goes back to the model as a message.
 """
@@ -13,13 +18,16 @@ import json
 from datetime import date
 from typing import Annotated
 
-from langchain_core.tools import BaseTool, tool
+from langchain_core.tools import BaseTool, InjectedToolArg, tool
 from pydantic import BaseModel, Field
 
 from app.db import SessionLocal
 from app.models import RequestType
 from app.services import accounts, service_requests, transactions
 from app.services.errors import InvalidInputError, NotFoundError
+
+# Set by code from the login token, hidden from the model.
+LoggedInCustomer = Annotated[int, InjectedToolArg]
 
 
 def _to_json(result: BaseModel | list[BaseModel]) -> str:
@@ -34,9 +42,10 @@ def _error(exc: Exception) -> str:
 
 
 @tool
-def list_customer_accounts(customer_id: int) -> str:
-    """List all bank accounts held by a customer, with account number, type (savings or
-    current) and balance. Call this first when you need an account number you do not have."""
+def list_my_accounts(customer_id: LoggedInCustomer) -> str:
+    """List all bank accounts of the customer you are talking to, with account number,
+    type (savings or current) and balance. Call this first when you need an account
+    number the customer has not given you."""
     try:
         with SessionLocal() as db:
             return _to_json(accounts.list_accounts(db, customer_id))
@@ -45,11 +54,11 @@ def list_customer_accounts(customer_id: int) -> str:
 
 
 @tool
-def get_account_balance(account_number: str) -> str:
+def get_account_balance(account_number: str, customer_id: LoggedInCustomer) -> str:
     """Get the current balance of one account. Account numbers look like ACC1011."""
     try:
         with SessionLocal() as db:
-            return _to_json(accounts.get_balance(db, account_number))
+            return _to_json(accounts.get_balance(db, customer_id, account_number))
     except NotFoundError as exc:
         return _error(exc)
 
@@ -57,44 +66,55 @@ def get_account_balance(account_number: str) -> str:
 @tool
 def get_recent_transactions(
     account_number: str,
+    customer_id: LoggedInCustomer,
     limit: Annotated[int, Field(ge=1, le=50)] = 5,
 ) -> str:
     """Get the most recent transactions on an account, newest first."""
     try:
         with SessionLocal() as db:
-            return _to_json(transactions.list_recent_transactions(db, account_number, limit))
+            return _to_json(
+                transactions.list_recent_transactions(db, customer_id, account_number, limit)
+            )
     except NotFoundError as exc:
         return _error(exc)
 
 
 @tool
-def get_transaction_details(account_number: str, transaction_id: int) -> str:
+def get_transaction_details(
+    account_number: str, transaction_id: int, customer_id: LoggedInCustomer
+) -> str:
     """Get one transaction by its id on the given account."""
     try:
         with SessionLocal() as db:
-            return _to_json(transactions.get_transaction(db, account_number, transaction_id))
+            return _to_json(
+                transactions.get_transaction(db, customer_id, account_number, transaction_id)
+            )
     except NotFoundError as exc:
         return _error(exc)
 
 
 @tool
-def get_account_statement(account_number: str, from_date: date, to_date: date) -> str:
+def get_account_statement(
+    account_number: str, from_date: date, to_date: date, customer_id: LoggedInCustomer
+) -> str:
     """Get an account statement between two dates (inclusive, YYYY-MM-DD) with opening and
     closing balances. Use this for questions about a period, such as "last month"."""
     try:
         with SessionLocal() as db:
-            return _to_json(transactions.get_statement(db, account_number, from_date, to_date))
+            return _to_json(
+                transactions.get_statement(db, customer_id, account_number, from_date, to_date)
+            )
     except (NotFoundError, InvalidInputError) as exc:
         return _error(exc)
 
 
 @tool
 def raise_service_request(
-    customer_id: int,
     request_type: RequestType,
     details: Annotated[str, Field(min_length=1, max_length=500)],
+    customer_id: LoggedInCustomer,
 ) -> str:
-    """Raise a service request for a customer: address_change (put the new address in
+    """Raise a service request for the customer: address_change (put the new address in
     details), cheque_book, or kyc_update. Only call this when the customer asks for it."""
     try:
         with SessionLocal() as db:
@@ -106,8 +126,8 @@ def raise_service_request(
 
 
 @tool
-def list_service_requests(customer_id: int) -> str:
-    """List a customer's service requests and their status, newest first."""
+def list_service_requests(customer_id: LoggedInCustomer) -> str:
+    """List the customer's service requests and their status, newest first."""
     try:
         with SessionLocal() as db:
             return _to_json(service_requests.list_service_requests(db, customer_id))
@@ -116,7 +136,7 @@ def list_service_requests(customer_id: int) -> str:
 
 
 TOOLS: list[BaseTool] = [
-    list_customer_accounts,
+    list_my_accounts,
     get_account_balance,
     get_recent_transactions,
     get_transaction_details,
@@ -125,11 +145,11 @@ TOOLS: list[BaseTool] = [
     list_service_requests,
 ]
 
-# Tool sets for the specialist agents. list_customer_accounts appears twice because
-# the transactions agent needs it to turn a customer id into an account number.
-ACCOUNT_TOOLS: list[BaseTool] = [list_customer_accounts, get_account_balance]
+# Tool sets for the specialist agents. list_my_accounts appears twice because the
+# transactions agent also needs it to find an account number.
+ACCOUNT_TOOLS: list[BaseTool] = [list_my_accounts, get_account_balance]
 TRANSACTION_TOOLS: list[BaseTool] = [
-    list_customer_accounts,
+    list_my_accounts,
     get_recent_transactions,
     get_transaction_details,
     get_account_statement,

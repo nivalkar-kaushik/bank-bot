@@ -6,6 +6,8 @@ from fastapi.responses import JSONResponse
 
 from app import models  # noqa: F401  (registers tables on Base.metadata)
 from app.api import router
+from app.auth import jwt_secret
+from app.auth import router as auth_router
 from app.chat import router as chat_router
 from app.db import Base, engine
 from app.services.errors import InvalidInputError, NotFoundError
@@ -14,11 +16,13 @@ from app.sessions import router as sessions_router
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    jwt_secret()  # fail at startup, not at the first login, when the signing key is missing
     Base.metadata.create_all(engine)
     yield
 
 
 app = FastAPI(title="BankBot", version="0.1.0", lifespan=lifespan)
+app.include_router(auth_router)
 app.include_router(router)
 app.include_router(chat_router)
 app.include_router(sessions_router)

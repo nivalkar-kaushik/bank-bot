@@ -22,25 +22,28 @@ class AgentStepLimitError(Exception):
     pass
 
 
-def run_tool_call(call: dict, allowed_tools: dict[str, BaseTool]) -> ToolMessage:
+def run_tool_call(call: dict, allowed_tools: dict[str, BaseTool], customer_id: int) -> ToolMessage:
     """Run one tool call from the model, only if the tool is in allowed_tools.
 
     A model can name any tool, including one it was never given. Checking the
     name here, in code, is what keeps each agent limited to its own tools.
+
+    customer_id is the logged-in customer. It is added after the model's arguments,
+    so it replaces any customer_id the model wrote into the call.
     """
     tool = allowed_tools.get(call["name"])
     if tool is None:
         content = json.dumps({"error": f"Tool {call['name']} is not available"})
     else:
         try:
-            content = tool.invoke(call["args"])
+            content = tool.invoke({**call["args"], "customer_id": customer_id})
         except Exception as exc:  # bad arguments from the model: report back so it can retry
             content = json.dumps({"error": f"Invalid arguments for {call['name']}: {exc}"})
     return ToolMessage(content=content, tool_call_id=call["id"], name=call["name"])
 
 
-def run_agent(message: str) -> list[BaseMessage]:
-    """Run the agent on one customer message and return the full message history."""
+def run_agent(message: str, customer_id: int) -> list[BaseMessage]:
+    """Run the agent on one message from the logged-in customer and return the full message history."""
     # bind_tools sends every tool's name, argument schema and docstring with each request.
     llm = get_chat_model().bind_tools(TOOLS)
     allowed = {t.name: t for t in TOOLS}
@@ -55,6 +58,6 @@ def run_agent(message: str) -> list[BaseMessage]:
             return messages
 
         for call in ai_message.tool_calls:
-            messages.append(run_tool_call(call, allowed))
+            messages.append(run_tool_call(call, allowed, customer_id))
 
     raise AgentStepLimitError(f"No final answer after {MAX_LLM_CALLS} model calls")

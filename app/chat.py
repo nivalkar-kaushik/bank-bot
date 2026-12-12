@@ -3,12 +3,13 @@ from contextlib import contextmanager
 from uuid import uuid4
 
 import httpx
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 
 from app.agent.graph import run_graph_agent
 from app.agent.loop import AgentStepLimitError, run_agent
 from app.agent.multi import run_multi_agent
+from app.auth import CurrentCustomer, current_customer_id
 from app.llm import OLLAMA_MODEL, get_chat_model
 from app.schemas import ChatRequest, ChatResponse, ConversationRequest, ToolCallRecord
 
@@ -18,7 +19,9 @@ SYSTEM_PROMPT = (
     "clearly and briefly. Amounts are in Indian rupees."
 )
 
-router = APIRouter(tags=["chat"])
+# Every chat endpoint needs a valid token, including /chat, which reads no account data:
+# routes are closed by default and opened only on purpose.
+router = APIRouter(tags=["chat"], dependencies=[Depends(current_customer_id)])
 
 
 @contextmanager
@@ -79,26 +82,27 @@ def chat(body: ChatRequest) -> ChatResponse:
 
 
 @router.post("/agent", response_model=ChatResponse)
-def agent_chat(body: ChatRequest) -> ChatResponse:
+def agent_chat(body: ChatRequest, customer_id: CurrentCustomer) -> ChatResponse:
     """Single agent with all tools, as a plain Python loop (app/agent/loop.py)."""
     with llm_errors_as_http():
-        messages = run_agent(body.message)
+        messages = run_agent(body.message, customer_id)
     return summarise_run(messages)
 
 
 @router.post("/agent/graph", response_model=ChatResponse)
-def agent_graph_chat(body: ChatRequest) -> ChatResponse:
+def agent_graph_chat(body: ChatRequest, customer_id: CurrentCustomer) -> ChatResponse:
     """Single agent with all tools, as a LangGraph graph (app/agent/graph.py)."""
     with llm_errors_as_http():
-        messages = run_graph_agent(body.message)
+        messages = run_graph_agent(body.message, customer_id)
     return summarise_run(messages)
 
 
 @router.post("/agent/multi", response_model=ChatResponse)
-def multi_agent_chat(body: ConversationRequest) -> ChatResponse:
+def multi_agent_chat(body: ConversationRequest, customer_id: CurrentCustomer) -> ChatResponse:
     """Coordinator routes to one specialist agent (app/agent/multi.py). Send the returned
-    thread_id with the next message to continue the same conversation."""
+    thread_id with the next message to continue the same conversation. A thread started
+    by another customer returns 404."""
     thread_id = str(body.thread_id or uuid4())
     with llm_errors_as_http():
-        messages, route = run_multi_agent(body.message, thread_id)
+        messages, route = run_multi_agent(body.message, thread_id, customer_id)
     return summarise_run(messages, route, thread_id)

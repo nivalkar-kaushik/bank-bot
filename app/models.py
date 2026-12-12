@@ -44,6 +44,7 @@ class Customer(Base):
     phone: Mapped[str] = mapped_column(String(20))
     address: Mapped[str] = mapped_column(String(300))
     kyc_verified_on: Mapped[date | None]
+    password_hash: Mapped[str] = mapped_column(String(200))  # scrypt, see app/auth.py
 
     accounts: Mapped[list["Account"]] = relationship(back_populates="customer")
 
