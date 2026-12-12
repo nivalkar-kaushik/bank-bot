@@ -1,3 +1,4 @@
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -10,6 +11,7 @@ from app.auth import jwt_secret
 from app.auth import router as auth_router
 from app.chat import router as chat_router
 from app.db import Base, engine
+from app.redaction import RedactingFilter
 from app.services.errors import InvalidInputError, NotFoundError
 from app.sessions import router as sessions_router
 
@@ -20,6 +22,10 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     Base.metadata.create_all(engine)
     yield
 
+
+# Request paths carry account numbers (/accounts/ACC1011/balance); mask them in the access log.
+# Uvicorn sets up its loggers before it imports this module, so the filter is not replaced.
+logging.getLogger("uvicorn.access").addFilter(RedactingFilter())
 
 app = FastAPI(title="BankBot", version="0.1.0", lifespan=lifespan)
 app.include_router(auth_router)

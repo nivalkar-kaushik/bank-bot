@@ -28,7 +28,7 @@ Requires Ollama running locally with `qwen2.5:7b` pulled (`ollama pull qwen2.5:7
 | `OLLAMA_NUM_CTX` | `8192` (tokens the model reads per call) |
 | `BANKBOT_SESSIONS_DB` | `bankbot_sessions.db` (conversation checkpoints) |
 | `BANKBOT_HISTORY_TOKENS` | `3000` (history sent to each model call) |
-| `BANKBOT_TRACE` | `1`: prints every graph node's output and timing to the console. Message text is included, so set `0` for anything but synthetic data |
+| `BANKBOT_TRACE` | `off`. Per-node console trace: `meta` (types, tool and argument names, lengths, timing; no message text), `redacted` (text with identifiers masked), `full` (raw text, synthetic data only) |
 
 ## Layout
 
@@ -48,7 +48,8 @@ Requires Ollama running locally with `qwen2.5:7b` pulled (`ollama pull qwen2.5:7
 | `app/agent/multi.py` | Coordinator routes each message to one specialist: accounts, transactions, service or general. State is checkpointed per `thread_id` and stores the owning customer. |
 | `app/agent/memory.py` | SQLite checkpointer, and the token-budget window of history sent to each model call. |
 | `app/sessions.py` | Read or delete one of the logged-in customer's stored conversations. |
-| `app/agent/trace.py` | `trace()`: per-node console output with timing, on unless `BANKBOT_TRACE=0`. |
+| `app/agent/trace.py` | `trace()`: per-node console output with timing, at the detail `BANKBOT_TRACE` sets. |
+| `app/redaction.py` | `redact()` masks emails, PAN, Aadhaar, phone and account numbers. `RedactingFilter` applies it to the uvicorn access log. |
 | `app/main.py` | App setup, table creation, error-to-status mapping. |
 | `scripts/seed.py` | Synthetic data generator (fixed random seed). |
 
@@ -73,4 +74,6 @@ Requires Ollama running locally with `qwen2.5:7b` pulled (`ollama pull qwen2.5:7
 
 `/me` is the customer in the token. Another customer's account number, transaction or `thread_id` returns 404, the same as one that does not exist.
 
-Known gaps: no rate limit or lockout on `/auth/token`, no way to revoke a token before it expires, stored conversations never expire, and the console trace prints message text.
+Logs: the trace is off by default, and the uvicorn access log masks account numbers in request paths. Redaction is pattern-based, so customer names and free-text addresses are not masked: `redacted` mode still prints them when a customer types them.
+
+Known gaps: no rate limit or lockout on `/auth/token`, no way to revoke a token before it expires, and stored conversations (`bankbot_sessions.db`) keep full message text with no expiry.

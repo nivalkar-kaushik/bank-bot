@@ -70,7 +70,8 @@ def build_bank_graph(checkpointer: BaseCheckpointSaver) -> CompiledStateGraph:
         decision: RouteDecision | None = result["parsed"]
         if decision is None:
             # Output that does not match RouteDecision goes to the general agent instead of failing.
-            trace("coordinator", f"could not parse routing output: {result['parsing_error']}")
+            # The error type only: the error text can quote the model's output.
+            trace("coordinator", f"could not parse routing output: {type(result['parsing_error']).__name__}")
         route = decision.specialist if decision else "general"
         tool_names = ", ".join(t.name for t in SPECIALIST_TOOLS[route]) or "none"
         trace("coordinator", f"edge coordinator -> {route}  (tools: {tool_names})")
@@ -131,8 +132,8 @@ def run_multi_agent(message: str, thread_id: str, customer_id: int) -> tuple[lis
     """
     config = _thread_config(thread_id)
     stored = len((_owned_state(thread_id, customer_id) or {}).get("messages", []))
-    trace("flow", f"START  thread={thread_id}  customer={customer_id}  "
-                  f"stored history: {stored} messages  {message!r}")
+    # The message itself is traced by the coordinator, where the trace mode controls its detail.
+    trace("flow", f"START  thread={thread_id}  customer={customer_id}  stored history: {stored} messages")
 
     # A fixed id lets this turn's messages be found in the returned history.
     human = HumanMessage(message, id=str(uuid4()))
