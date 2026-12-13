@@ -155,3 +155,38 @@ TRANSACTION_TOOLS: list[BaseTool] = [
     get_account_statement,
 ]
 SERVICE_TOOLS: list[BaseTool] = [raise_service_request, list_service_requests]
+
+# Tools that change data. The agent graphs ask the customer to confirm before running one.
+WRITE_TOOL_NAMES: frozenset[str] = frozenset({"raise_service_request"})
+
+
+def describe_write(call: dict) -> str:
+    """One line for the customer describing a write call, built from its arguments by code.
+
+    The text shown for confirmation never comes from the model's own wording.
+    """
+    args = call.get("args", {})
+    if call["name"] == "raise_service_request":
+        request_type = str(getattr(args.get("request_type"), "value", args.get("request_type", "service")))
+        return f"Raise a {request_type.replace('_', ' ')} request: {args.get('details', '')}"
+    return f"Run {call['name'].replace('_', ' ')}"
+
+
+def describe_write_result(content: str) -> str:
+    """One line for the customer stating what a confirmed or declined write did, built from
+    the tool result by code so the reply cannot claim a write that did not happen.
+
+    Error details stay with the model and the logs; the customer gets a fixed sentence.
+    """
+    try:
+        data = json.loads(content)
+    except (TypeError, ValueError):
+        data = None
+    if not isinstance(data, dict):
+        data = {}
+    if data.get("status") == "declined":
+        return "Cancelled. Nothing was saved."
+    if "id" in data:
+        request_type = str(data.get("request_type", "service")).replace("_", " ")
+        return f"Request #{data['id']} raised ({request_type}), status: {data.get('status', 'open')}."
+    return "The request was not raised because of an error. Nothing was saved."

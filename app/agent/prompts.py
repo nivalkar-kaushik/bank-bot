@@ -63,7 +63,11 @@ def service_prompt() -> str:
         f"{_base()} You handle service requests: address change, cheque book and KYC update, "
         "and the status of existing requests. Only raise a request the customer explicitly "
         "asked for. For an address change, ask for the full new address if the customer has "
-        "not given it. The customer is already logged in, so never ask for a customer id."
+        "not given it. When you call raise_service_request, the app asks the customer to "
+        "confirm before anything is saved, so do not ask for confirmation yourself. If a tool "
+        "result says the customer declined, acknowledge it briefly and do not call the tool "
+        "again. Say a request was raised only when the tool result contains its id; if the "
+        "result contains an error, tell the customer the request was not raised and why. The customer is already logged in, so never ask for a customer id."
     )
 
 

@@ -11,7 +11,7 @@ from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 
 from app.agent.multi import delete_session, get_session
 from app.auth import CurrentCustomer
-from app.schemas import SessionMessage, SessionOut, ToolCallRecord
+from app.schemas import PendingAction, SessionMessage, SessionOut, ToolCallRecord
 
 router = APIRouter(prefix="/sessions", tags=["sessions"])
 
@@ -29,12 +29,14 @@ def _to_session_message(m: BaseMessage) -> SessionMessage:
 
 @router.get("/{thread_id}", response_model=SessionOut)
 async def read_session(thread_id: UUID, customer_id: CurrentCustomer) -> SessionOut:
-    """Everything stored for one conversation: every message, including tool calls and results."""
+    """Everything stored for one conversation: every message, including tool calls and results,
+    and any write action waiting for confirmation."""
     values = await get_session(str(thread_id), customer_id)  # NotFoundError becomes 404 in main.py
     return SessionOut(
         thread_id=str(thread_id),
         route=values.get("route"),
         messages=[_to_session_message(m) for m in values.get("messages", [])],
+        pending_actions=[PendingAction(**a) for a in values["pending_actions"]],
     )
 
 

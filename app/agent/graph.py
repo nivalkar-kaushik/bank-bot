@@ -14,6 +14,11 @@ Which tools an agent may use is fixed when the graph is built, by name. The tool
 objects that run come from the toolbox in config["configurable"]["toolbox"], the
 in-process functions or the MCP server's tools (app/agent/mcp_client.py), so the
 same graph runs against either. The nodes are async because MCP tool calls are.
+
+With confirm_writes=True, call_tools pauses the run with interrupt() before it runs a
+write tool (WRITE_TOOL_NAMES in tools.py) and resumes when the client answers. The
+answer is a structured value checked by code. interrupt() needs a checkpointer, so
+only graphs compiled into a checkpointed parent (multi.py) can use it.
 """
 
 import time
@@ -25,12 +30,20 @@ from langchain_core.tools import BaseTool
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import interrupt
 
-from app.agent.loop import MAX_LLM_CALLS, AgentStepLimitError, arun_tool_call
+from app.agent.loop import (
+    MAX_LLM_CALLS,
+    AgentStepLimitError,
+    argument_error,
+    arun_tool_call,
+    declined_message,
+    invalid_arguments_message,
+)
 from app.agent.mcp_client import LOCAL_TOOLBOX, Toolbox
 from app.agent.memory import recent_history
 from app.agent.prompts import single_agent_prompt
-from app.agent.tools import TOOLS
+from app.agent.tools import TOOLS, WRITE_TOOL_NAMES, describe_write
 from app.agent.trace import trace
 from app.llm import get_chat_model
 
@@ -45,9 +58,14 @@ def toolbox_from(config: RunnableConfig) -> Toolbox:
 
 
 def build_agent_graph(
-    tools: list[BaseTool], prompt: Callable[[], str], name: str = "agent"
+    tools: list[BaseTool], prompt: Callable[[], str], name: str = "agent", *, confirm_writes: bool = False
 ) -> CompiledStateGraph:
-    """tools names the tools this agent may use; name labels its lines in the trace output."""
+    """tools names the tools this agent may use; name labels its lines in the trace output.
+
+    confirm_writes=True pauses the run before any write tool and runs it only if the client
+    resumes with True. It needs a checkpointer on the graph that contains this one. With
+    False, write tools are refused.
+    """
     tool_names = [t.name for t in tools]
     model = get_chat_model()
 
@@ -70,8 +88,35 @@ def build_agent_graph(
     async def call_tools(state: AgentState, config: RunnableConfig) -> dict:
         allowed = allowed_tools(config)
         last = state["messages"][-1]
+        writes = [c for c in last.tool_calls if c["name"] in WRITE_TOOL_NAMES and c["name"] in allowed]
+        # A write with bad arguments goes back to the model without asking the customer:
+        # a confirmation is only worth asking for a call that can run as shown.
+        invalid = {c["id"]: error for c in writes if (error := argument_error(c))}
+        writes = [c for c in writes if c["id"] not in invalid]
+        write_ids = {c["id"] for c in writes}
+
+        confirmed = False
+        if writes and confirm_writes:
+            # Nothing above this line may change data. On resume LangGraph runs this node again
+            # from its first line, and interrupt() then returns the client's answer instead of pausing.
+            decision = interrupt(
+                {"actions": [
+                    {"id": c["id"], "tool": c["name"], "args": c["args"], "summary": describe_write(c)}
+                    for c in writes
+                ]}
+            )
+            confirmed = decision is True  # anything other than exactly True is a decline
+            trace(f"{name}.tools", "confirmed" if confirmed else "declined")
+
         # One at a time, in the order the model asked, as in the plain loop.
-        results = [await arun_tool_call(call, allowed, state["customer_id"]) for call in last.tool_calls]
+        results = []
+        for call in last.tool_calls:
+            if call["id"] in invalid:
+                results.append(invalid_arguments_message(call, invalid[call["id"]]))
+            elif call["id"] in write_ids and confirm_writes and not confirmed:
+                results.append(declined_message(call))
+            else:
+                results.append(await arun_tool_call(call, allowed, state["customer_id"], allow_writes=confirmed))
         for result in results:
             trace(f"{name}.tools", result)
         return {"messages": results}

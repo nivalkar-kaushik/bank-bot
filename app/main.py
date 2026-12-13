@@ -6,7 +6,7 @@ from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 
 from app import models  # noqa: F401  (registers tables on Base.metadata)
-from app.agent.multi import bank_graph_lifespan
+from app.agent.multi import ConfirmationStateError, bank_graph_lifespan
 from app.api import router
 from app.auth import jwt_secret
 from app.auth import router as auth_router
@@ -39,6 +39,11 @@ app.include_router(sessions_router)
 @app.exception_handler(NotFoundError)
 async def not_found_handler(_: Request, exc: NotFoundError) -> JSONResponse:
     return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content={"detail": str(exc)})
+
+
+@app.exception_handler(ConfirmationStateError)
+async def confirmation_state_handler(_: Request, exc: ConfirmationStateError) -> JSONResponse:
+    return JSONResponse(status_code=status.HTTP_409_CONFLICT, content={"detail": str(exc)})
 
 
 @app.exception_handler(InvalidInputError)

@@ -101,6 +101,7 @@ The model never sees or chooses `customer_id`: it is hidden from the tool schema
 | 4. Coordinator plus specialists (`/agent/multi`) | One agent with every tool spends tokens on schemas it does not need and has more tools to confuse. | A coordinator makes one structured-output routing call (Pydantic schema, falls back to `general` on unparseable output). Each specialist gets 2 to 4 tools; code rejects any tool outside an agent's set. | Smaller tool sets per call. A question that spans two specialists still gets only one of them. |
 | 5. Memory | A follow-up such as "ACC1011" after "which account?" arrived with no context. | LangGraph SQLite checkpointer keyed by `thread_id`; each model call gets a 3,000-token window of recent history that always starts at a customer message; the coordinator sees only the conversation, not tool traffic. | State is saved when a node returns. A failed turn leaves a customer message with no reply in the history. |
 | 6a. Authorisation | "I am customer 3" made the model pass `customer_id=3` to a tool and read another customer's data (IDOR, OWASP API1). A rule in the prompt cannot prevent this. | JWT login (scrypt password hashes, constant-time compare, one error message for wrong email or password). `customer_id` is an injected tool argument the model never sees. Every query filters by owner. Another customer's account or thread returns 404, the same as one that does not exist. Threads store their owner. | Security decisions are made in code. Verified with 10 checks, including a forged token (`sub` changed from 1 to 3 → 401). |
+| 6b. Confirmation before a write | `raise_service_request` wrote its database row as soon as the model decided to call it, even when it had misread the customer. | `interrupt()` pauses the graph before any write tool runs. The API returns `status: "awaiting_confirmation"` with the pending action, and the client resumes the same `thread_id` with `confirm: true` or `false`. The summary shown to the customer is built by code from the tool arguments. `/agent` and `/agent/graph` refuse write tools. | Approval is a structured field checked by code, and anything other than `true` counts as a decline. A paused node reruns from its first line on resume, so nothing that changes data may run before `interrupt()`. |
 | 6c. PII in logs | The console trace printed names, balances and account numbers; request paths in the access log carried account numbers. | Trace off by default, with `meta`, `redacted` and `full` modes. `redact()` masks email, PAN, Aadhaar, phone and account numbers. A logging filter applies it to the access log. | Pattern-based redaction misses names and free-text addresses, so `meta` is the only mode that is safe for anything a customer types. |
 | 7c. MCP server | The tools only existed as Python objects inside the agent's process, so no other client (another agent, an IDE, a desktop assistant) could use them without new integration code. | A separate MCP server (`mcp` SDK 2.x, Streamable HTTP) exposes the 7 tools. The client sends the login JWT as a Bearer token; the server verifies it before any tool runs and each tool reads the customer id from it. No tool takes a `customer_id` argument. Tools return Pydantic models, so each one publishes an output schema and returns structured JSON. Reads and the one write are marked with tool annotations. | Moving tools across a process boundary moves the authorisation check with them: the server cannot trust a customer id the caller sends. The SDK logged tool error text with account numbers in it, so the redaction filter from 6c had to be added here too. |
 | 7c. Agent as MCP client | The MCP server worked with a test client, but the app's own agents still called the tools in-process. | `BANKBOT_TOOLS=mcp` makes `/agent/graph` and `/agent/multi` open one MCP connection per request with the customer's token, run `tools/list`, and wrap each listed tool as a LangChain tool. Each agent declares its tools by name and looks them up in the toolbox it is given, so one graph runs against either source. MCP client calls are async, so the graph nodes, the checkpointer (`AsyncSqliteSaver`, opened at app startup) and the session routes became async. | The MCP client runs its transport in a task group, which wrapped every error raised while connected, including "Ollama unreachable", in an `ExceptionGroup`, and the 503 mapping stopped matching. The toolbox unwraps them. An unreachable MCP server fails the request with 503 instead of being reported to the model. Checkpoints written by the sync saver load in the async one. |
@@ -110,10 +111,10 @@ Issues hit along the way:
 - `Base.metadata.create_all()` creates missing tables but does not add columns, so adding `password_hash` failed with `no such column` until the database was reseeded. The project reseeds instead of using migrations.
 - `fastapi dev` reloads code on change but keeps the environment it started with, so a changed environment variable needs a restart.
 - The 7B model sometimes skipped the first step of a two-step question ("which of my accounts has more money?"). Stating the order in the prompt and in the `list_my_accounts` docstring made it pass in the test run.
+- In the first Ollama run of the confirmation step, the model called `raise_service_request` without the required `details`. The customer was asked to confirm, the call then failed validation, and the model still replied "I have raised a request". Two fixes: write arguments are now checked against the tool schema before the pause, so an invalid call goes back to the model instead of to the customer, the service prompt says a request counts as raised only when the tool result contains its id, and the reply to a confirmation is built by code from the tool result instead of by the model.
 
 ## Next steps
 
-- Human confirmation before a write: pause the graph with `interrupt()` before `raise_service_request` and resume on an explicit `confirm` field.
 - Observability and cost: per-request record of each node, model call and tool call, with tokens, latency and an equivalent hosted-API cost.
 - Evals: a synthetic question set scored for routing accuracy, tool choice and answer correctness, run before every prompt change.
 - Hardening: login rate limit, token revocation, expiry of stored conversations.
@@ -179,11 +180,11 @@ Both scripts log in through `POST /auth/token`, so the API must be running. `mcp
 | `app/api.py` | HTTP routes. Each one calls a single service function. |
 | `app/llm.py` | Builds the Ollama chat model. All LLM calls go through `get_chat_model()`. |
 | `app/chat.py` | `POST /chat`: sends one message to the LLM, no tools and no memory. Returns 503 when Ollama is unreachable. |
-| `app/agent/tools.py` | Service functions wrapped as LLM tools, plus the tool set for each specialist. Docstrings are what the model reads. `customer_id` is an injected argument the model never sees. |
+| `app/agent/tools.py` | Service functions wrapped as LLM tools, plus the tool set for each specialist. Docstrings are what the model reads. `customer_id` is an injected argument the model never sees. `WRITE_TOOL_NAMES` lists the tools that need confirmation. |
 | `app/agent/prompts.py` | System prompts for the single agent, the coordinator and each specialist. |
-| `app/agent/loop.py` | Tool-calling agent as a plain loop: model, tools, model, until no tool calls. |
-| `app/agent/graph.py` | The same agent as a LangGraph graph: model node, tools node, conditional edge. `build_agent_graph(tools, prompt)` also builds each specialist. |
-| `app/agent/multi.py` | Coordinator routes each message to one specialist: accounts, transactions, service or general. State is checkpointed per `thread_id` and stores the owning customer. The graph is built at app startup (`bank_graph_lifespan`). |
+| `app/agent/loop.py` | Tool-calling agent as a plain loop: model, tools, model, until no tool calls. `run_tool_call` refuses write tools unless the caller passes `allow_writes=True`. |
+| `app/agent/graph.py` | The same agent as a LangGraph graph: model node, tools node, conditional edge. `build_agent_graph(tools, prompt)` also builds each specialist; with `confirm_writes=True` its tools node calls `interrupt()` before any write tool. |
+| `app/agent/multi.py` | Coordinator routes each message to one specialist: accounts, transactions, service or general. State is checkpointed per `thread_id` and stores the owning customer. The graph is built at app startup (`bank_graph_lifespan`). `run_multi_agent` and `resume_multi_agent` return a `TurnResult`, including the actions waiting for confirmation. |
 | `app/agent/mcp_client.py` | Where tools come from. `open_toolbox()` yields the in-process tools, or connects to the MCP server with the customer's token and wraps each listed tool for LangGraph. |
 | `app/agent/memory.py` | Async SQLite checkpointer, and the token-budget window of history sent to each model call. |
 | `app/sessions.py` | Read or delete one of the logged-in customer's stored conversations. |
@@ -216,6 +217,51 @@ Both scripts log in through `POST /auth/token`, so the API must be running. `mcp
 
 `/me` is the customer in the token. Another customer's account number, transaction or `thread_id` returns 404, the same as one that does not exist.
 
+### Confirming a write (`POST /agent/multi`)
+
+Before a write tool (`raise_service_request`) runs, the service agent pauses and the response asks the customer to confirm. Nothing is saved until the client answers with `confirm: true`. The arguments are checked against the tool's schema first: a call with a missing or invalid field goes back to the model as an error, and the customer is never asked to confirm it. The model never decides whether confirmation happened: the answer is a boolean field in the request body, and any value other than `true` cancels the action.
+
+Request 1:
+
+```json
+{"message": "I need a new cheque book", "thread_id": null}
+```
+
+Response 1 (excerpt):
+
+```json
+{
+  "reply": "Please confirm: Raise a cheque book request: new cheque book. Send confirm true or false with this thread_id.",
+  "status": "awaiting_confirmation",
+  "route": "service",
+  "thread_id": "7f3c…",
+  "pending_actions": [
+    {
+      "tool": "raise_service_request",
+      "args": {"request_type": "cheque_book", "details": "new cheque book"},
+      "summary": "Raise a cheque book request: new cheque book"
+    }
+  ]
+}
+```
+
+Request 2, same thread, no `message`:
+
+```json
+{"thread_id": "7f3c…", "confirm": true}
+```
+
+Response 2 (excerpt): `"status": "answered"` and `"reply": "Request #7 raised (cheque book), status: open."`. That reply is built by code from the tool result, not written by the model, so it cannot claim a write that failed. With `"confirm": false` the row is not written, the model is told the customer declined, and the reply is "Cancelled. Nothing was saved." A failed write gives "The request was not raised because of an error. Nothing was saved."; the error detail goes to the model and the logs, not to the customer. `GET /sessions/{thread_id}` also lists `pending_actions` while a thread is waiting.
+
+The request body must contain exactly one of `message` and `confirm`, and `confirm` needs `thread_id` (otherwise 422). 409 is returned when:
+
+- a `message` is sent to a thread that is waiting for confirmation: "A request is waiting for confirmation. Send confirm true or false for this thread first."
+- `confirm` is sent to a thread that is not waiting: "Nothing is waiting for confirmation in this session."
+
+`confirm` on an unknown thread, or another customer's, returns 404 like any other thread access.
+
+`/agent` and `/agent/graph` refuse write tools: they keep no saved state to pause in, so the model gets an error saying the action needs confirmation and nothing is written. Only `/agent/multi` can raise a service request through the chat endpoints.
+
 ## MCP server
 
 `mcp_server/` serves the bank tools over the Model Context Protocol (Streamable HTTP at `/mcp`). An MCP client calls `tools/list` to get each tool's name, description, input schema and output schema, and `tools/call` to run one.
@@ -237,9 +283,9 @@ Why a separate server when REST already exists: the REST API needs client code w
 MCP limits in this version:
 
 - The MCP server accepts the same token as the REST API, and with `BANKBOT_TOOLS=mcp` the API forwards the customer's token to it unchanged (token passthrough). The MCP specification says a server should only accept tokens issued for it. Fixing that needs an `aud` claim per service, or a token exchange where the API issues a separate MCP token.
-- Tool annotations (`read_only_hint`) are hints for the client. Nothing stops a client from calling `raise_service_request` without asking the customer first.
+- Tool annotations (`read_only_hint`) are hints for the client, and nothing enforces them. BankBot's own agent now asks the customer before writing (`/agent/multi`, see [Confirming a write](#confirming-a-write-post-agentmulti)), but the MCP server itself still accepts `raise_service_request` from any authenticated MCP client without confirmation.
 - Data residency: tool results contain customer data. Connecting a client whose model runs outside India (a hosted assistant, for example) sends that data out of the country, which RBI data-localisation rules and the DPDP Act restrict. Only connect clients whose model runs locally or in India.
 
 Logs: the trace is off by default, and the uvicorn access log masks account numbers in request paths. The MCP server applies the same filter to its logs, which include the text of failed tool calls. Redaction is pattern-based, so customer names and free-text addresses are not masked: `redacted` mode still prints them when a customer types them.
 
-Known gaps: no rate limit or lockout on `/auth/token`, no way to revoke a token before it expires, stored conversations (`bankbot_sessions.db`) keep full message text with no expiry, and service requests are written without asking the customer to confirm.
+Known gaps: no rate limit or lockout on `/auth/token`, no way to revoke a token before it expires, stored conversations (`bankbot_sessions.db`) keep full message text with no expiry, and an MCP client can still write a service request without a confirmation step. Two `confirm: true` requests for the same paused thread that arrive at the same moment both pass the pending check, so the write can run twice; a per-thread lock or an idempotency key on the service request closes this.
