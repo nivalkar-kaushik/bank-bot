@@ -1,7 +1,9 @@
 """Conversation memory: where history is stored, and how much of it each model call sees.
 
 Storage: a LangGraph checkpointer saves the graph state after every node, keyed by
-thread_id, in a SQLite file kept separate from the bank database.
+thread_id, in a SQLite file kept separate from the bank database. The graphs run
+async, so the checkpointer is the async SQLite one. It holds an open connection, so
+it is opened at app startup and closed at shutdown (open_checkpointer).
 
 Window: stored history grows with every turn, but each model call receives only
 the most recent messages that fit in HISTORY_TOKEN_BUDGET. Everything stays in
@@ -9,20 +11,21 @@ storage; only what is sent to the model is cut.
 """
 
 import os
-import sqlite3
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, trim_messages
 from langchain_core.messages.utils import count_tokens_approximately
-from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 SESSIONS_DB_PATH = os.getenv("BANKBOT_SESSIONS_DB", "bankbot_sessions.db")
 HISTORY_TOKEN_BUDGET = int(os.getenv("BANKBOT_HISTORY_TOKENS", "3000"))
 
 
-def create_checkpointer() -> SqliteSaver:
-    # check_same_thread=False is safe: SqliteSaver serialises access with its own lock.
-    conn = sqlite3.connect(SESSIONS_DB_PATH, check_same_thread=False)
-    return SqliteSaver(conn)
+@asynccontextmanager
+async def open_checkpointer() -> AsyncIterator[AsyncSqliteSaver]:
+    async with AsyncSqliteSaver.from_conn_string(SESSIONS_DB_PATH) as checkpointer:
+        yield checkpointer
 
 
 def recent_history(messages: list[BaseMessage]) -> list[BaseMessage]:

@@ -1,5 +1,6 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import Annotated
 from uuid import uuid4
 
 import httpx
@@ -8,8 +9,9 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, System
 
 from app.agent.graph import run_graph_agent
 from app.agent.loop import AgentStepLimitError, run_agent
+from app.agent.mcp_client import ToolServerError, open_toolbox
 from app.agent.multi import run_multi_agent
-from app.auth import CurrentCustomer, current_customer_id
+from app.auth import CurrentCustomer, current_customer_id, oauth2_scheme
 from app.llm import OLLAMA_MODEL, get_chat_model
 from app.schemas import ChatRequest, ChatResponse, ConversationRequest, ToolCallRecord
 
@@ -23,6 +25,10 @@ SYSTEM_PROMPT = (
 # routes are closed by default and opened only on purpose.
 router = APIRouter(tags=["chat"], dependencies=[Depends(current_customer_id)])
 
+# The caller's raw token. With BANKBOT_TOOLS=mcp it is forwarded to the MCP server, which
+# checks it again and reads the customer from it.
+BearerToken = Annotated[str, Depends(oauth2_scheme)]
+
 
 @contextmanager
 def llm_errors_as_http() -> Iterator[None]:
@@ -33,6 +39,8 @@ def llm_errors_as_http() -> Iterator[None]:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "LLM server is not reachable") from exc
     except AgentStepLimitError as exc:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
+    except ToolServerError as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Tool server is not reachable") from exc
 
 
 def ask(message: str) -> ChatResponse:
@@ -90,19 +98,27 @@ def agent_chat(body: ChatRequest, customer_id: CurrentCustomer) -> ChatResponse:
 
 
 @router.post("/agent/graph", response_model=ChatResponse)
-def agent_graph_chat(body: ChatRequest, customer_id: CurrentCustomer) -> ChatResponse:
-    """Single agent with all tools, as a LangGraph graph (app/agent/graph.py)."""
+async def agent_graph_chat(
+    body: ChatRequest, customer_id: CurrentCustomer, token: BearerToken
+) -> ChatResponse:
+    """Single agent with all tools, as a LangGraph graph (app/agent/graph.py). Tools are
+    in-process or on the MCP server, as BANKBOT_TOOLS sets."""
     with llm_errors_as_http():
-        messages = run_graph_agent(body.message, customer_id)
+        async with open_toolbox(token) as toolbox:
+            messages = await run_graph_agent(body.message, customer_id, toolbox)
     return summarise_run(messages)
 
 
 @router.post("/agent/multi", response_model=ChatResponse)
-def multi_agent_chat(body: ConversationRequest, customer_id: CurrentCustomer) -> ChatResponse:
+async def multi_agent_chat(
+    body: ConversationRequest, customer_id: CurrentCustomer, token: BearerToken
+) -> ChatResponse:
     """Coordinator routes to one specialist agent (app/agent/multi.py). Send the returned
     thread_id with the next message to continue the same conversation. A thread started
-    by another customer returns 404."""
+    by another customer returns 404. Tools are in-process or on the MCP server, as
+    BANKBOT_TOOLS sets."""
     thread_id = str(body.thread_id or uuid4())
     with llm_errors_as_http():
-        messages, route = run_multi_agent(body.message, thread_id, customer_id)
+        async with open_toolbox(token) as toolbox:
+            messages, route = await run_multi_agent(body.message, thread_id, customer_id, toolbox)
     return summarise_run(messages, route, thread_id)

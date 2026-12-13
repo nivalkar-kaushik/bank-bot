@@ -8,9 +8,16 @@
 
 import json
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langchain_core.tools import BaseTool
 
+from app.agent.mcp_client import ToolServerError
 from app.agent.prompts import single_agent_prompt
 from app.agent.tools import TOOLS
 from app.llm import get_chat_model
@@ -20,6 +27,14 @@ MAX_LLM_CALLS = 6  # stops a model that keeps calling tools from looping forever
 
 class AgentStepLimitError(Exception):
     pass
+
+
+def _not_available(call: dict) -> str:
+    return json.dumps({"error": f"Tool {call['name']} is not available"})
+
+
+def _invalid_arguments(call: dict, exc: Exception) -> str:
+    return json.dumps({"error": f"Invalid arguments for {call['name']}: {exc}"})
 
 
 def run_tool_call(call: dict, allowed_tools: dict[str, BaseTool], customer_id: int) -> ToolMessage:
@@ -33,12 +48,33 @@ def run_tool_call(call: dict, allowed_tools: dict[str, BaseTool], customer_id: i
     """
     tool = allowed_tools.get(call["name"])
     if tool is None:
-        content = json.dumps({"error": f"Tool {call['name']} is not available"})
+        content = _not_available(call)
     else:
         try:
             content = tool.invoke({**call["args"], "customer_id": customer_id})
-        except Exception as exc:  # bad arguments from the model: report back so it can retry
-            content = json.dumps({"error": f"Invalid arguments for {call['name']}: {exc}"})
+        except Exception as exc:  # noqa: BLE001  any bad-argument error goes back to the model
+            content = _invalid_arguments(call, exc)
+    return ToolMessage(content=content, tool_call_id=call["id"], name=call["name"])
+
+
+async def arun_tool_call(
+    call: dict, allowed_tools: dict[str, BaseTool], customer_id: int
+) -> ToolMessage:
+    """run_tool_call for the async graphs, whose tools may be calls to the MCP server.
+
+    An unreachable MCP server fails the whole request instead of being reported to
+    the model, which could only apologise or retry.
+    """
+    tool = allowed_tools.get(call["name"])
+    if tool is None:
+        content = _not_available(call)
+    else:
+        try:
+            content = await tool.ainvoke({**call["args"], "customer_id": customer_id})
+        except ToolServerError:
+            raise
+        except Exception as exc:  # noqa: BLE001  any bad-argument error goes back to the model
+            content = _invalid_arguments(call, exc)
     return ToolMessage(content=content, tool_call_id=call["id"], name=call["name"])
 
 

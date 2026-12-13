@@ -28,9 +28,9 @@ def _to_session_message(m: BaseMessage) -> SessionMessage:
 
 
 @router.get("/{thread_id}", response_model=SessionOut)
-def read_session(thread_id: UUID, customer_id: CurrentCustomer) -> SessionOut:
+async def read_session(thread_id: UUID, customer_id: CurrentCustomer) -> SessionOut:
     """Everything stored for one conversation: every message, including tool calls and results."""
-    values = get_session(str(thread_id), customer_id)  # NotFoundError becomes 404 in main.py
+    values = await get_session(str(thread_id), customer_id)  # NotFoundError becomes 404 in main.py
     return SessionOut(
         thread_id=str(thread_id),
         route=values.get("route"),
@@ -39,7 +39,7 @@ def read_session(thread_id: UUID, customer_id: CurrentCustomer) -> SessionOut:
 
 
 @router.delete("/{thread_id}", status_code=status.HTTP_204_NO_CONTENT)
-def remove_session(thread_id: UUID, customer_id: CurrentCustomer) -> Response:
+async def remove_session(thread_id: UUID, customer_id: CurrentCustomer) -> Response:
     """Delete a conversation and all its checkpoints."""
-    delete_session(str(thread_id), customer_id)
+    await delete_session(str(thread_id), customer_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

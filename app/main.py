@@ -6,6 +6,7 @@ from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 
 from app import models  # noqa: F401  (registers tables on Base.metadata)
+from app.agent.multi import bank_graph_lifespan
 from app.api import router
 from app.auth import jwt_secret
 from app.auth import router as auth_router
@@ -20,7 +21,8 @@ from app.sessions import router as sessions_router
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     jwt_secret()  # fail at startup, not at the first login, when the signing key is missing
     Base.metadata.create_all(engine)
-    yield
+    async with bank_graph_lifespan():  # conversation store and multi-agent graph
+        yield
 
 
 # Request paths carry account numbers (/accounts/ACC1011/balance); mask them in the access log.

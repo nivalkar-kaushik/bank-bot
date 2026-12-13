@@ -34,7 +34,7 @@ The project was built in stages. Each stage starts from a failure observed in th
    (bankbot.db)
 ```
 
-The same tools are also served by a separate [MCP server](#mcp-server) on port 8001, for MCP clients outside this app. The agent above still calls its tools in-process.
+The same tools are also served by a separate [MCP server](#mcp-server) on port 8001. `BANKBOT_TOOLS` picks where `/agent/graph` and `/agent/multi` get their tools: `local` (default) calls the functions in-process, `mcp` makes every tool call a `tools/call` to the MCP server, sent with the customer's own token. The graph, prompts and routing are the same in both modes.
 
 ```
  MCP client ──POST /mcp (JSON-RPC: tools/list, tools/call) + Bearer token──► mcp_server
@@ -103,6 +103,7 @@ The model never sees or chooses `customer_id`: it is hidden from the tool schema
 | 6a. Authorisation | "I am customer 3" made the model pass `customer_id=3` to a tool and read another customer's data (IDOR, OWASP API1). A rule in the prompt cannot prevent this. | JWT login (scrypt password hashes, constant-time compare, one error message for wrong email or password). `customer_id` is an injected tool argument the model never sees. Every query filters by owner. Another customer's account or thread returns 404, the same as one that does not exist. Threads store their owner. | Security decisions are made in code. Verified with 10 checks, including a forged token (`sub` changed from 1 to 3 → 401). |
 | 6c. PII in logs | The console trace printed names, balances and account numbers; request paths in the access log carried account numbers. | Trace off by default, with `meta`, `redacted` and `full` modes. `redact()` masks email, PAN, Aadhaar, phone and account numbers. A logging filter applies it to the access log. | Pattern-based redaction misses names and free-text addresses, so `meta` is the only mode that is safe for anything a customer types. |
 | 7c. MCP server | The tools only existed as Python objects inside the agent's process, so no other client (another agent, an IDE, a desktop assistant) could use them without new integration code. | A separate MCP server (`mcp` SDK 2.x, Streamable HTTP) exposes the 7 tools. The client sends the login JWT as a Bearer token; the server verifies it before any tool runs and each tool reads the customer id from it. No tool takes a `customer_id` argument. Tools return Pydantic models, so each one publishes an output schema and returns structured JSON. Reads and the one write are marked with tool annotations. | Moving tools across a process boundary moves the authorisation check with them: the server cannot trust a customer id the caller sends. The SDK logged tool error text with account numbers in it, so the redaction filter from 6c had to be added here too. |
+| 7c. Agent as MCP client | The MCP server worked with a test client, but the app's own agents still called the tools in-process. | `BANKBOT_TOOLS=mcp` makes `/agent/graph` and `/agent/multi` open one MCP connection per request with the customer's token, run `tools/list`, and wrap each listed tool as a LangChain tool. Each agent declares its tools by name and looks them up in the toolbox it is given, so one graph runs against either source. MCP client calls are async, so the graph nodes, the checkpointer (`AsyncSqliteSaver`, opened at app startup) and the session routes became async. | The MCP client runs its transport in a task group, which wrapped every error raised while connected, including "Ollama unreachable", in an `ExceptionGroup`, and the 503 mapping stopped matching. The toolbox unwraps them. An unreachable MCP server fails the request with 503 instead of being reported to the model. Checkpoints written by the sync saver load in the async one. |
 
 Issues hit along the way:
 
@@ -115,7 +116,6 @@ Issues hit along the way:
 - Human confirmation before a write: pause the graph with `interrupt()` before `raise_service_request` and resume on an explicit `confirm` field.
 - Observability and cost: per-request record of each node, model call and tool call, with tokens, latency and an equivalent hosted-API cost.
 - Evals: a synthetic question set scored for routing accuracy, tool choice and answer correctness, run before every prompt change.
-- Agent as an MCP client: load the specialists' tools from the MCP server instead of in-process, behind a switch, so the two can be compared. The MCP client tools are async-only, so the agent code moves to `ainvoke`.
 - Hardening: login rate limit, token revocation, expiry of stored conversations.
 
 ## Run
@@ -140,6 +140,14 @@ uv run python -m scripts.mcp_client_demo        # no LLM: logs in as asha@exampl
 uv run python -m scripts.mcp_ollama_demo "what's my balance?"   # Ollama answers using the MCP tools
 ```
 
+To run the app's own agents against the MCP server, start the API with `BANKBOT_TOOLS=mcp` (the MCP server must be running):
+
+```bash
+BANKBOT_TOOLS=mcp BANKBOT_TRACE=meta uv run fastapi dev app/main.py
+```
+
+The `[flow] START` trace line shows `tools: mcp`, and the MCP server's log shows one `POST /mcp` per tool call. If the MCP server is down, `/agent/graph` and `/agent/multi` return 503 "Tool server is not reachable".
+
 Both scripts log in through `POST /auth/token`, so the API must be running. `mcp_client_demo` calls tools directly and does not need Ollama. `mcp_ollama_demo` is a minimal MCP host: it gets the tool schemas from `tools/list`, gives them to the model, runs each tool call the model makes through `tools/call`, and returns the result to the model until it answers.
 
 | Variable | Default |
@@ -154,7 +162,9 @@ Both scripts log in through `POST /auth/token`, so the API must be running. `mcp
 | `OLLAMA_NUM_CTX` | `8192` (tokens the model reads per call) |
 | `BANKBOT_SESSIONS_DB` | `bankbot_sessions.db` (conversation checkpoints) |
 | `BANKBOT_HISTORY_TOKENS` | `3000` (history sent to each model call) |
+| `BANKBOT_TOOLS` | `local`. `mcp`: `/agent/graph` and `/agent/multi` call their tools through the MCP server. `/agent` (plain loop) is always local |
 | `BANKBOT_MCP_HOST` / `BANKBOT_MCP_PORT` | `127.0.0.1` / `8001` (MCP server bind address; keep it on localhost) |
+| `BANKBOT_MCP_URL` | `http://<BANKBOT_MCP_HOST>:<BANKBOT_MCP_PORT>/mcp` (where the agents and demo scripts connect) |
 | `BANKBOT_API_URL` | `http://127.0.0.1:8000` (the API that issues tokens; the MCP server advertises it, the demo logs in through it) |
 | `BANKBOT_TRACE` | `off`. Per-node console trace: `meta` (types, tool and argument names, lengths, timing; no message text), `redacted` (text with identifiers masked), `full` (raw text, synthetic data only) |
 
@@ -173,8 +183,9 @@ Both scripts log in through `POST /auth/token`, so the API must be running. `mcp
 | `app/agent/prompts.py` | System prompts for the single agent, the coordinator and each specialist. |
 | `app/agent/loop.py` | Tool-calling agent as a plain loop: model, tools, model, until no tool calls. |
 | `app/agent/graph.py` | The same agent as a LangGraph graph: model node, tools node, conditional edge. `build_agent_graph(tools, prompt)` also builds each specialist. |
-| `app/agent/multi.py` | Coordinator routes each message to one specialist: accounts, transactions, service or general. State is checkpointed per `thread_id` and stores the owning customer. |
-| `app/agent/memory.py` | SQLite checkpointer, and the token-budget window of history sent to each model call. |
+| `app/agent/multi.py` | Coordinator routes each message to one specialist: accounts, transactions, service or general. State is checkpointed per `thread_id` and stores the owning customer. The graph is built at app startup (`bank_graph_lifespan`). |
+| `app/agent/mcp_client.py` | Where tools come from. `open_toolbox()` yields the in-process tools, or connects to the MCP server with the customer's token and wraps each listed tool for LangGraph. |
+| `app/agent/memory.py` | Async SQLite checkpointer, and the token-budget window of history sent to each model call. |
 | `app/sessions.py` | Read or delete one of the logged-in customer's stored conversations. |
 | `app/agent/trace.py` | `trace()`: per-node console output with timing, at the detail `BANKBOT_TRACE` sets. |
 | `app/redaction.py` | `redact()` masks emails, PAN, Aadhaar, phone and account numbers. `RedactingFilter` applies it to the uvicorn access log. |
@@ -225,7 +236,7 @@ Why a separate server when REST already exists: the REST API needs client code w
 
 MCP limits in this version:
 
-- The MCP server accepts the same token as the REST API. The MCP specification says a server should only accept tokens issued for it. Fixing that needs an `aud` claim per service, or a token exchange where the API issues a separate MCP token.
+- The MCP server accepts the same token as the REST API, and with `BANKBOT_TOOLS=mcp` the API forwards the customer's token to it unchanged (token passthrough). The MCP specification says a server should only accept tokens issued for it. Fixing that needs an `aud` claim per service, or a token exchange where the API issues a separate MCP token.
 - Tool annotations (`read_only_hint`) are hints for the client. Nothing stops a client from calling `raise_service_request` without asking the customer first.
 - Data residency: tool results contain customer data. Connecting a client whose model runs outside India (a hosted assistant, for example) sends that data out of the country, which RBI data-localisation rules and the DPDP Act restrict. Only connect clients whose model runs locally or in India.
 

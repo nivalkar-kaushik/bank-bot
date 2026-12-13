@@ -25,14 +25,11 @@ import sys
 
 import httpx
 import httpx2
-from mcp import Client, MCPError
-from mcp.client.streamable_http import streamable_http_client
+from mcp import MCPError
+
+from app.agent.mcp_client import connect
 
 API_URL = os.getenv("BANKBOT_API_URL", "http://127.0.0.1:8000")
-MCP_URL = os.getenv(
-    "BANKBOT_MCP_URL",
-    f"http://{os.getenv('BANKBOT_MCP_HOST', '127.0.0.1')}:{os.getenv('BANKBOT_MCP_PORT', '8001')}/mcp",
-)
 
 
 def login(email: str) -> str:
@@ -45,12 +42,6 @@ def login(email: str) -> str:
     if response.status_code != 200:
         sys.exit(f"Login failed: HTTP {response.status_code} {response.text}")
     return response.json()["access_token"]
-
-
-def connect(token: str | None) -> Client:
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-    http = httpx2.AsyncClient(headers=headers, timeout=httpx2.Timeout(30, read=300))
-    return Client(streamable_http_client(MCP_URL, http_client=http))
 
 
 def show(title: str, result) -> None:

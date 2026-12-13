@@ -14,15 +14,15 @@ Needs the REST API (login), the MCP server and Ollama running:
 """
 
 import asyncio
-import json
 import sys
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from app.agent.loop import MAX_LLM_CALLS
+from app.agent.mcp_client import connect, result_text
 from app.agent.prompts import single_agent_prompt
 from app.llm import get_chat_model
-from scripts.mcp_client_demo import connect, login
+from scripts.mcp_client_demo import login
 
 
 def to_model_tool(tool) -> dict:
@@ -35,16 +35,6 @@ def to_model_tool(tool) -> dict:
             "parameters": tool.input_schema,
         },
     }
-
-
-def result_text(result) -> str:
-    """The tool result as the text the model reads."""
-    if result.is_error:
-        text = " ".join(getattr(block, "text", "") for block in result.content)
-        return json.dumps({"error": text})
-    if result.structured_content is not None:
-        return json.dumps(result.structured_content)
-    return " ".join(getattr(block, "text", "") for block in result.content)
 
 
 async def main(question: str, email: str) -> None:

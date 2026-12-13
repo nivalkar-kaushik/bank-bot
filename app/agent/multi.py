@@ -11,9 +11,14 @@ under the request's thread_id and the next request on that thread starts from it
 
 The saved state includes customer_id, so each thread belongs to the customer who
 started it. A thread that belongs to someone else is treated as if it did not exist.
+
+The graph is async and its checkpointer holds an open database connection, so both
+are created at app startup by bank_graph_lifespan() (entered in app/main.py).
 """
 
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -27,7 +32,8 @@ from pydantic import BaseModel, Field
 from app.agent import prompts
 from app.agent.graph import AgentState, build_agent_graph
 from app.agent.loop import MAX_LLM_CALLS, AgentStepLimitError
-from app.agent.memory import conversation_only, create_checkpointer, recent_history
+from app.agent.mcp_client import Toolbox, tool_source
+from app.agent.memory import conversation_only, open_checkpointer, recent_history
 from app.agent.tools import ACCOUNT_TOOLS, SERVICE_TOOLS, TRANSACTION_TOOLS
 from app.agent.trace import trace
 from app.llm import get_chat_model
@@ -58,13 +64,13 @@ def build_bank_graph(checkpointer: BaseCheckpointSaver) -> CompiledStateGraph:
     router_llm = get_chat_model().with_structured_output(RouteDecision, include_raw=True)
     general_llm = get_chat_model()
 
-    def coordinator(state: BankState) -> dict:
+    async def coordinator(state: BankState) -> dict:
         # The coordinator only needs what was said, not the tool traffic behind each answer.
         history = recent_history(conversation_only(state["messages"]))
         trace("coordinator", state["messages"][-1])
         trace("coordinator", f"sees {len(history)} of {len(state['messages'])} stored messages")
         started = time.perf_counter()
-        result = router_llm.invoke([SystemMessage(prompts.coordinator_prompt()), *history])
+        result = await router_llm.ainvoke([SystemMessage(prompts.coordinator_prompt()), *history])
         trace("coordinator", result["raw"], time.perf_counter() - started)  # the JSON the model produced
 
         decision: RouteDecision | None = result["parsed"]
@@ -77,10 +83,10 @@ def build_bank_graph(checkpointer: BaseCheckpointSaver) -> CompiledStateGraph:
         trace("coordinator", f"edge coordinator -> {route}  (tools: {tool_names})")
         return {"route": route}
 
-    def general(state: BankState) -> dict:
+    async def general(state: BankState) -> dict:
         history = recent_history(conversation_only(state["messages"]))
         started = time.perf_counter()
-        reply = general_llm.invoke([SystemMessage(prompts.general_prompt()), *history])
+        reply = await general_llm.ainvoke([SystemMessage(prompts.general_prompt()), *history])
         trace("general.model", reply, time.perf_counter() - started)
         return {"messages": [reply]}
 
@@ -102,21 +108,39 @@ def build_bank_graph(checkpointer: BaseCheckpointSaver) -> CompiledStateGraph:
     return graph.compile(checkpointer=checkpointer)
 
 
-CHECKPOINTER = create_checkpointer()
-BANK_GRAPH = build_bank_graph(CHECKPOINTER)
+_bank_graph: CompiledStateGraph | None = None
+_checkpointer: BaseCheckpointSaver | None = None
+
+
+@asynccontextmanager
+async def bank_graph_lifespan() -> AsyncIterator[None]:
+    """Open the conversation store and build the graph for the life of the app."""
+    global _bank_graph, _checkpointer
+    async with open_checkpointer() as checkpointer:
+        _checkpointer, _bank_graph = checkpointer, build_bank_graph(checkpointer)
+        try:
+            yield
+        finally:
+            _bank_graph = _checkpointer = None
+
+
+def _graph() -> CompiledStateGraph:
+    if _bank_graph is None:
+        raise RuntimeError("The bank graph is built at app startup; enter bank_graph_lifespan() first")
+    return _bank_graph
 
 
 def _thread_config(thread_id: str) -> dict[str, Any]:
     return {"configurable": {"thread_id": thread_id}}
 
 
-def _owned_state(thread_id: str, customer_id: int) -> dict[str, Any] | None:
+async def _owned_state(thread_id: str, customer_id: int) -> dict[str, Any] | None:
     """The thread's saved state, None if it has none yet.
 
     Raises NotFoundError when the thread belongs to another customer, or was saved
     without an owner, so its contents are never read or extended by this caller.
     """
-    values = BANK_GRAPH.get_state(_thread_config(thread_id)).values
+    values = (await _graph().aget_state(_thread_config(thread_id))).values
     if not values:
         return None
     if values.get("customer_id") != customer_id:
@@ -124,24 +148,31 @@ def _owned_state(thread_id: str, customer_id: int) -> dict[str, Any] | None:
     return values
 
 
-def run_multi_agent(message: str, thread_id: str, customer_id: int) -> tuple[list[BaseMessage], str]:
+async def run_multi_agent(
+    message: str, thread_id: str, customer_id: int, toolbox: Toolbox | None = None
+) -> tuple[list[BaseMessage], str]:
     """Add one message from the logged-in customer to a conversation and route it to a specialist.
 
     Returns only this turn's messages (from the new customer message onward) and
-    the route taken. Earlier turns stay in the checkpointer.
+    the route taken. Earlier turns stay in the checkpointer. toolbox defaults to the
+    in-process tools.
     """
-    config = _thread_config(thread_id)
-    stored = len((_owned_state(thread_id, customer_id) or {}).get("messages", []))
+    stored = len((await _owned_state(thread_id, customer_id) or {}).get("messages", []))
     # The message itself is traced by the coordinator, where the trace mode controls its detail.
-    trace("flow", f"START  thread={thread_id}  customer={customer_id}  stored history: {stored} messages")
+    trace("flow", f"START  thread={thread_id}  customer={customer_id}  "
+          f"stored history: {stored} messages  tools: {tool_source(toolbox)}")
 
     # A fixed id lets this turn's messages be found in the returned history.
     human = HumanMessage(message, id=str(uuid4()))
     started = time.perf_counter()
     try:
-        result = BANK_GRAPH.invoke(
+        result = await _graph().ainvoke(
             {"messages": [human], "customer_id": customer_id},
-            config={**config, "recursion_limit": 2 * MAX_LLM_CALLS + 2},
+            config={
+                # The toolbox is passed per request and is not saved in the checkpoint.
+                "configurable": {"thread_id": thread_id, "toolbox": toolbox},
+                "recursion_limit": 2 * MAX_LLM_CALLS + 2,
+            },
         )
     except GraphRecursionError as exc:
         raise AgentStepLimitError(f"No final answer after {MAX_LLM_CALLS} model calls") from exc
@@ -153,15 +184,16 @@ def run_multi_agent(message: str, thread_id: str, customer_id: int) -> tuple[lis
     return messages[turn_start:], result["route"]
 
 
-def get_session(thread_id: str, customer_id: int) -> dict[str, Any]:
+async def get_session(thread_id: str, customer_id: int) -> dict[str, Any]:
     """The saved state of one of the customer's conversations."""
-    values = _owned_state(thread_id, customer_id)
+    values = await _owned_state(thread_id, customer_id)
     if values is None:
         raise NotFoundError("Session not found")
     return values
 
 
-def delete_session(thread_id: str, customer_id: int) -> None:
+async def delete_session(thread_id: str, customer_id: int) -> None:
     """Remove every saved checkpoint of one of the customer's conversations."""
-    get_session(thread_id, customer_id)  # raises unless the caller owns the thread
-    CHECKPOINTER.delete_thread(thread_id)
+    await get_session(thread_id, customer_id)  # raises unless the caller owns the thread
+    _graph()  # raises before startup, like every other entry point
+    await _checkpointer.adelete_thread(thread_id)
