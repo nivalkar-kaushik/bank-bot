@@ -68,14 +68,24 @@ def create_access_token(customer_id: int) -> str:
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/token")
 
 
+def decode_token(token: str) -> tuple[int, int]:
+    """Verify a token's signature and expiry and return (customer_id, expires_at).
+
+    Raises jwt.InvalidTokenError or ValueError for any token that fails a check. Shared
+    by the REST API and the MCP server so both accept exactly the same tokens.
+    """
+    # algorithms is fixed: a token cannot choose a weaker algorithm (or "none") for itself.
+    claims = jwt.decode(
+        token, jwt_secret(), algorithms=[JWT_ALGORITHM], options={"require": ["sub", "exp"]}
+    )
+    return int(claims["sub"]), int(claims["exp"])
+
+
 def current_customer_id(token: Annotated[str, Depends(oauth2_scheme)]) -> int:
     """Verify the token's signature and expiry and return the customer id it was issued to."""
     try:
-        # algorithms is fixed: a token cannot choose a weaker algorithm (or "none") for itself.
-        claims = jwt.decode(
-            token, jwt_secret(), algorithms=[JWT_ALGORITHM], options={"require": ["sub", "exp"]}
-        )
-        return int(claims["sub"])
+        customer_id, _ = decode_token(token)
+        return customer_id
     except (jwt.InvalidTokenError, ValueError) as exc:
         raise HTTPException(
             status.HTTP_401_UNAUTHORIZED,
