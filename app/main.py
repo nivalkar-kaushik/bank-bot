@@ -1,9 +1,11 @@
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from app import models  # noqa: F401  (registers tables on Base.metadata)
 from app.agent.multi import ConfirmationStateError, bank_graph_lifespan
@@ -35,6 +37,22 @@ app.include_router(router)
 app.include_router(chat_router)
 app.include_router(sessions_router)
 
+# The web UI is three static files. They hold no customer data, so they need no token;
+# every call the page makes to the API carries the customer's bearer token.
+STATIC_DIR = Path(__file__).parent / "static"
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+# Scripts, styles and requests are limited to this origin, so injected markup cannot load
+# outside code or send data elsewhere. The page itself uses no inline script or style.
+UI_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+        "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
+
 
 @app.exception_handler(NotFoundError)
 async def not_found_handler(_: Request, exc: NotFoundError) -> JSONResponse:
@@ -55,3 +73,9 @@ async def invalid_input_handler(_: Request, exc: InvalidInputError) -> JSONRespo
 def health() -> dict[str, str]:
     """Liveness check: returns ok when the server is up."""
     return {"status": "ok"}
+
+
+@app.get("/", include_in_schema=False)
+def index() -> FileResponse:
+    """The web UI: login form and chat page."""
+    return FileResponse(STATIC_DIR / "index.html", headers=UI_HEADERS)

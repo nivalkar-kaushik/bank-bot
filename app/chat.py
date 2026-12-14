@@ -92,7 +92,7 @@ def summarise_run(
         confirm_text = (
             "Please confirm: "
             + "; ".join(p.summary for p in pending)
-            + ". Send confirm true or false with this thread_id."
+            + "."
         )
         reply = f"{outcomes} {confirm_text}" if outcomes else confirm_text
     elif outcomes:

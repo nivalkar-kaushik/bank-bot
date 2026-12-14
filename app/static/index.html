@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BankBot</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <main id="login-view" class="login" hidden>
+    <form id="login-form" class="card" autocomplete="on">
+      <h1>BankBot</h1>
+      <p class="muted">Log in to chat with the assistant.</p>
+      <label for="email">Email</label>
+      <input id="email" name="username" type="email" placeholder="asha@example.com" autocomplete="username" required>
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required>
+      <p id="login-error" class="form-error" role="alert" hidden></p>
+      <button id="login-button" type="submit">Log in</button>
+    </form>
+  </main>
+
+  <div id="chat-view" class="chat" hidden>
+    <header class="topbar">
+      <strong>BankBot</strong>
+      <span id="user-email" class="muted"></span>
+      <button id="new-button" type="button" class="secondary">New conversation</button>
+      <button id="logout-button" type="button" class="secondary">Log out</button>
+    </header>
+    <div id="messages" class="messages" role="log" aria-live="polite"></div>
+    <p id="thinking" class="thinking" hidden></p>
+    <form id="chat-form" class="composer">
+      <input id="message" type="text" maxlength="2000" placeholder="Ask about your accounts, transactions or a service request" autocomplete="off" required>
+      <button id="send-button" type="submit">Send</button>
+    </form>
+  </div>
+</body>
+</html>

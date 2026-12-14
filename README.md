@@ -1,5 +1,9 @@
 # BankBot
 
+![BankBot web UI: a balance question answered by the accounts agent, then a cheque book request that waits for the customer's confirmation before it is saved](docs/bankbot-ui.png)
+
+*The web UI with `qwen2.5:7b` running locally on synthetic seed data. The service request is saved only after the customer clicks Confirm, and the "Request #3 raised" line is built by code from the tool result.*
+
 A customer-support assistant for a retail bank, built with FastAPI, SQLite, LangGraph and a self-hosted LLM (Ollama, `qwen2.5:7b`). A logged-in customer asks questions in plain language ("what's my balance?", "how much did I spend in the first week of December?", "I need a new cheque book"). A coordinator agent routes each message to a specialist agent, and that agent answers from the bank's own data through tools.
 
 The project was built in stages. Each stage starts from a failure observed in the previous one and adds the piece that fixes it. [How it evolved](#how-it-evolved) lists those failures and fixes. All customer data is synthetic.
@@ -129,7 +133,7 @@ uv run python -m scripts.seed                   # reset bankbot.db; prints each 
 uv run fastapi dev app/main.py                  # API on http://127.0.0.1:8000, docs at /docs
 ```
 
-Every endpoint except `/health` and `/auth/token` needs a bearer token. In `/docs`, click **Authorize** and enter a customer's email as the username plus the demo password. A new `BANKBOT_JWT_SECRET` invalidates all issued tokens, so log in again after changing it.
+Every endpoint except `/health`, `/auth/token`, `/` and `/static/*` needs a bearer token. In `/docs`, click **Authorize** and enter a customer's email as the username plus the demo password. A new `BANKBOT_JWT_SECRET` invalidates all issued tokens, so log in again after changing it.
 
 Requires Ollama running locally with `qwen2.5:7b` pulled (`ollama pull qwen2.5:7b`).
 
@@ -190,7 +194,10 @@ Both scripts log in through `POST /auth/token`, so the API must be running. `mcp
 | `app/sessions.py` | Read or delete one of the logged-in customer's stored conversations. |
 | `app/agent/trace.py` | `trace()`: per-node console output with timing, at the detail `BANKBOT_TRACE` sets. |
 | `app/redaction.py` | `redact()` masks emails, PAN, Aadhaar, phone and account numbers. `RedactingFilter` applies it to the uvicorn access log. |
-| `app/main.py` | App setup, table creation, error-to-status mapping. |
+| `app/main.py` | App setup, table creation, error-to-status mapping, and the web UI routes (`/` with its security headers, `/static`). |
+| `app/static/index.html` | The login form and chat page. No inline script or style. |
+| `app/static/app.js` | Login, chat, confirmation and session handling against the JSON API. |
+| `app/static/style.css` | Page styles. |
 | `mcp_server/server.py` | MCP server: `JwtVerifier` and the 7 bank tools. Tool descriptions are read from `app/agent/tools.py`. |
 | `scripts/seed.py` | Synthetic data generator (fixed random seed). |
 | `scripts/mcp_client_demo.py` | MCP client with no LLM: logs in, runs `tools/list`, calls tools, and shows the refusals. |
@@ -200,6 +207,8 @@ Both scripts log in through `POST /auth/token`, so the API must be running. `mcp
 
 | Method | Path |
 |--------|------|
+| GET | `/` (web UI, no token needed) |
+| GET | `/static/*` (UI script and styles, no token needed) |
 | POST | `/auth/token` (form fields `username` = email, `password`; no token needed) |
 | GET | `/me/accounts` |
 | GET | `/accounts/{account_number}/balance` |
@@ -231,7 +240,7 @@ Response 1 (excerpt):
 
 ```json
 {
-  "reply": "Please confirm: Raise a cheque book request: new cheque book. Send confirm true or false with this thread_id.",
+  "reply": "Please confirm: Raise a cheque book request: new cheque book.",
   "status": "awaiting_confirmation",
   "route": "service",
   "thread_id": "7f3c…",
@@ -262,6 +271,22 @@ The request body must contain exactly one of `message` and `confirm`, and `confi
 
 `/agent` and `/agent/graph` refuse write tools: they keep no saved state to pause in, so the model gets an error saying the action needs confirmation and nothing is written. Only `/agent/multi` can raise a service request through the chat endpoints.
 
+## Web UI
+
+After starting the app (see [Run](#run)), open http://127.0.0.1:8000/ and log in with a seeded customer's email (for example `asha@example.com`) and the demo password.
+
+The page is plain HTML, CSS and JavaScript with no framework, build step or external URL. It does the following:
+
+- Posts the login form to `POST /auth/token` and shows the API's error text on failure.
+- Sends each message to `POST /agent/multi` and keeps the returned `thread_id`, so the conversation has memory. "New conversation" drops the `thread_id` and clears the message list.
+- Shows the route, tool names, LLM call count and seconds taken under each reply, and a "BankBot is thinking..." line with elapsed seconds while the model works (15 to 60 seconds on a laptop CPU). The input is disabled while a request is in flight.
+- When the response has `status: "awaiting_confirmation"`, shows each pending action's summary with Confirm and Cancel buttons, which send `confirm: true` or `false` for the same `thread_id`. The message input stays disabled until the customer answers.
+- On a 401 it clears the token and returns to the login form with "Session expired, please log in again". Other errors appear in the chat as an error bubble with the status code and detail.
+
+The token and email are kept in `sessionStorage`: they survive a page refresh and are dropped when the tab closes, and other tabs cannot read them. The message list and `thread_id` live in memory only, so a refresh keeps the login but starts an empty conversation.
+
+Every string from the server or the customer, including model output, is written with `textContent`. The script never uses `innerHTML`, `insertAdjacentHTML`, `document.write` or `eval`. `GET /` also sends a `Content-Security-Policy` header (`default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`), plus `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. The page has no inline script or style, so the policy needs no `unsafe-inline`. `/` and `/static/*` need no token because they hold no customer data; every API call from the page sends the bearer token.
+
 ## MCP server
 
 `mcp_server/` serves the bank tools over the Model Context Protocol (Streamable HTTP at `/mcp`). An MCP client calls `tools/list` to get each tool's name, description, input schema and output schema, and `tools/call` to run one.
@@ -288,4 +313,4 @@ MCP limits in this version:
 
 Logs: the trace is off by default, and the uvicorn access log masks account numbers in request paths. The MCP server applies the same filter to its logs, which include the text of failed tool calls. Redaction is pattern-based, so customer names and free-text addresses are not masked: `redacted` mode still prints them when a customer types them.
 
-Known gaps: no rate limit or lockout on `/auth/token`, no way to revoke a token before it expires, stored conversations (`bankbot_sessions.db`) keep full message text with no expiry, and an MCP client can still write a service request without a confirmation step. Two `confirm: true` requests for the same paused thread that arrive at the same moment both pass the pending check, so the write can run twice; a per-thread lock or an idempotency key on the service request closes this.
+Known gaps: no rate limit or lockout on `/auth/token`, no way to revoke a token before it expires, stored conversations (`bankbot_sessions.db`) keep full message text with no expiry, and an MCP client can still write a service request without a confirmation step. Two `confirm: true` requests for the same paused thread that arrive at the same moment both pass the pending check, so the write can run twice; a per-thread lock or an idempotency key on the service request closes this. When a write call fails argument validation (for example `raise_service_request` without `details`), nothing is saved, but the model can still tell the customer the request was raised: the code-built outcome line covers confirmed writes only.
